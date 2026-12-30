@@ -1,6 +1,6 @@
 {
   "name": "maap-user-workspace-management-jupyter-extension",
-  "version": "0.1.5",
+  "version": "1.1.0",
   "description": "Manage user resources.",
   "keywords": [
     "jupyter",
@@ -70,7 +70,8 @@
   },
   "jupyterlab": {
     "extension": true,
-    "outputDir": "maap_user_workspace_management_jupyter_extension/labextension"
+    "outputDir": "maap_user_workspace_management_jupyter_extension/labextension",
+    "schemaDir": "schema"
   },
   "jupyter-releaser": {
     "hooks": {

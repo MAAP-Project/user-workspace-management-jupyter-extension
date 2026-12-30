@@ -3,13 +3,34 @@ import { PageConfig } from "@jupyterlab/coreutils";
 import { Dialog, ICommandPalette, showDialog, Notification } from "@jupyterlab/apputils";
 import { IFileBrowserFactory } from "@jupyterlab/filebrowser";
 import { IStateDB } from '@jupyterlab/statedb';
-import { getUserInfo, getUserInfoAsyncWrapper } from "./getKeycloak";
+import { ISettingRegistry } from '@jupyterlab/settingregistry';
 import { SshWidget, UserInfoWidget } from './widgets';
 import { DropdownSelector } from './selector';
 import { popupResult } from './dialogs';
 import { request, RequestResult } from './request';
+import { createMaapApi, type MaapApi } from './utils/api';
 
-const profileId = 'maapsec-extension:IMaapProfile';
+// Module-level API instance
+let maapApi: MaapApi | null = null;
+
+/**
+ * Initialize the MAAP API instance with settings
+ */
+export function initializeMaapApi(settings: ISettingRegistry.ISettings): void {
+  const getLatestSettings = async () => {
+    const apiUrlRes = await settings.get('maapApiUrl');
+    const tokenRes = await settings.get('maapToken');
+    const workspaceBucketRes = await settings.get('workspaceBucket');
+
+    return {
+      maapApiUrl: (apiUrlRes.composite as string) ?? '',
+      maapToken: (tokenRes.composite as string) ?? '',
+      workspaceBucket: (workspaceBucketRes.composite as string) ?? ''
+    };
+  };
+
+  maapApi = createMaapApi(getLatestSettings);
+}
 
 export async function checkSSH() {
   showDialog({
@@ -22,58 +43,76 @@ export async function checkSSH() {
 
 export function checkUserInfo(): void {
   getUserInfo(function(profile: any) {
-    if (profile['cas:username'] === undefined) {
+    
+    if (profile == undefined) {
+      Notification.error("Get user profile failed.");
+      return;
+    }
+
+    if (profile['username'] === undefined) {
         Notification.error("Get user profile failed.");
         return;
     }
-    let username = profile['cas:username']
-    let email = profile['cas:email']
-    let org = profile['organization']
+    let username = profile['username']
+    let email = profile['email']
+    let orgs = profile['organizations']
+    orgs = orgs.map(org => org.name).join(", ");
 
     // popup info
     showDialog({
       title: 'User Information:',
-      body: new UserInfoWidget(username,email,org),
+      body: new UserInfoWidget(username,email,orgs),
       focusNodeSelector: 'input',
       buttons: [Dialog.okButton({label: 'Ok'})]
     });
   });
 }
 
-export async function getPresignedUrl(state: IStateDB, key:string, duration:string): Promise<string> {
-  const profile = await getUsernameToken(state);  
+export async function getPresignedUrl(state: IStateDB, key: any, duration:string): Promise<string> {
+  if (!maapApi) {
+    Notification.error('MAAP API not initialized', {autoClose: 3000});
+    return '';
+  }
+
+  const profile = await getUsernameToken(state);
 
   return new Promise<string>(async (resolve, reject) => {
     let presignedUrl = '';
 
     console.log("The key is: ", key)
 
-    var relUrl = "/" + window.location.pathname.split("/")[1] + "/" + window.location.pathname.split("/")[2] + "/jupyter-server-extension/uwm/getSignedS3Url";
-       
-    relUrl += "?home_path=" + PageConfig.getOption("serverRoot");
-    relUrl += "&key=" + key["path"];
-    relUrl += "&username=" + profile.uname;
-    relUrl += "&proxy-ticket=" + profile.ticket;
-    relUrl += "&duration=" + duration;
-    
-    request('get', relUrl).then((res: RequestResult) => {
-      if (res.ok) {
-        let data:any = JSON.parse(res.data);
-        console.log(data)
-        if (data.status_code == 200) {
-          presignedUrl = data.url;
-          resolve(presignedUrl);
-        } else if (data.status_code == 404) {
-          resolve(data.message);
-        } else {
-          Notification.error('Failed to get presigned s3 url', {autoClose: 3000});
-          resolve(data.url);
-        }
-      } else {
-        Notification.error('Failed to get presigned s3 url', {autoClose: 3000});
-        resolve(presignedUrl);
+    if (key.type === 'directory') {                                                                             
+      Notification.error('Presigned S3 links do not support folders', {autoClose: 5000});                       
+      resolve('');                                                                                              
+      return;                                                                                                   
+    }  
+
+    const presignedS3Url = await maapApi!.getPresigneds3Url(key.path, duration, profile.username);
+
+    if (presignedS3Url && presignedS3Url["url"]) {
+      resolve(presignedS3Url["url"]);
+    } else {
+      let err_message = "Error getting the presigned s3 url, make sure your current folder is mounted to S3";
+      try {
+        let presignedS3UrlParsed = JSON.parse(presignedS3Url.message); 
+        if (presignedS3UrlParsed["message"]) {
+          err_message = presignedS3UrlParsed["message"]
+        } 
+      } catch (err) {
+        console.error(`JSON Parsing failed: ${err}`);
       }
-    });
+
+      Notification.error(err_message, {
+        autoClose: 5000,
+        actions: [
+          {
+            label: 'More info about which directories are mounted to s3',
+            callback: () => window.open('https://docs.maap-project.org/en/latest/system_reference_guide/share_data.html#Share-Data', '_blank')
+          }
+        ]
+      });
+      resolve(presignedUrl);
+    }
   });
 }
 
@@ -81,8 +120,12 @@ export function activateGetPresignedUrl(
   app: JupyterFrontEnd,
   palette: ICommandPalette,
   factory: IFileBrowserFactory,
-  state: IStateDB
+  state: IStateDB,
+  settings: ISettingRegistry.ISettings
 ): void {
+  // Initialize the MAAP API instance
+  initializeMaapApi(settings);
+
   const { commands } = app;
   const { tracker } = factory;
 
@@ -123,35 +166,40 @@ export function activateGetPresignedUrl(
   // }
 }
 
-let ade_server = '';
-var valuesUrl = new URL(PageConfig.getBaseUrl() + 'jupyter-server-extension/getConfig');
-
-request('get', valuesUrl.href).then((res: RequestResult) => {
-  if (res.ok) {
-    let environment = JSON.parse(res.data);
-    ade_server = environment['ade_server'];
-  }
-});
-
 export async function getUsernameToken(state: IStateDB) {
-  let defResult = {uname: 'anonymous', ticket: ''}
+  const defResult = {username: 'anonymous', session_key: ''};
 
-  if ("https://" + ade_server === document.location.origin) {
-    let kcProfile = await getUserInfoAsyncWrapper();
+  if (!maapApi) {
+    Notification.error('MAAP API not initialized', {autoClose: 3000});
+    return defResult;
+  }
 
-    if (kcProfile['cas:username'] === undefined) {
-      Notification.error("Get profile failed.");
-      return defResult
-    } else {
-      return {uname: kcProfile['cas:username'], ticket: kcProfile['proxyGrantingTicket']}
+  let profile = await getUserInfo(null);
+  if (profile['username'] === undefined) {
+    Notification.error("Get profile failed.");
+    return defResult
+  } else {
+    return {username: profile['username'], session_key: profile['session_key']}
+  }
+}
+
+
+export async function getUserInfo(callback, firstTry=true) {
+    const defResult = {username: 'anonymous', session_key: ''};
+    if (!maapApi) {
+      Notification.error('MAAP API not initialized', {autoClose: 3000});
+      return defResult;
     }
 
-  } else {
-    return state.fetch(profileId).then((profile) => {
-      let profileObj = JSON.parse(JSON.stringify(profile));
-      return {uname: profileObj.preferred_username, ticket: profileObj.proxyGrantingTicket}
-    }).catch((error) => {
-      return defResult
-    });
-  }
+    const profileInformation = await maapApi!.getProfileInformation();
+    if (!profileInformation && firstTry) {
+      getUserInfo(callback, false)
+    } else if (profileInformation && callback) {
+      callback(profileInformation);
+    }
+
+    if (profileInformation) {
+      return profileInformation;
+    }
+    return defResult;
 }
